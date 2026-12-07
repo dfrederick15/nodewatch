@@ -67,6 +67,9 @@ export class AMIClient {
 
   // Runs an Asterisk CLI command and returns the raw output string.
   async command(socket: net.Socket, cmdString: string): Promise<string> {
+    // A CR or LF would end the COMMAND header and let the caller inject
+    // arbitrary AMI actions onto this authenticated socket.
+    if (/[\r\n]/.test(cmdString)) throw new Error("AMI command may not contain line breaks");
     const actionID = "cmd_" + Math.random().toString(36).slice(2);
     const packet =
       `ACTION: COMMAND\r\n` +
@@ -169,6 +172,7 @@ export class AMIClient {
   }
 
   private async _login(socket: net.Socket, user: string, password: string): Promise<void> {
+    assertSingleLine(user, password);
     const actionID = "login_" + user;
     const packet =
       `ACTION: LOGIN\r\n` +
@@ -184,6 +188,7 @@ export class AMIClient {
   }
 
   private async _loginEvents(socket: net.Socket, user: string, password: string): Promise<void> {
+    assertSingleLine(user, password);
     const actionID = "evlogin_" + user;
     const packet =
       `ACTION: LOGIN\r\n` +
@@ -259,6 +264,12 @@ export class AMIClient {
       `ActionID: ${actionID}\r\n\r\n`;
     await this._write(socket, packet);
     return this._readResponse(socket, actionID);
+  }
+}
+
+function assertSingleLine(...values: string[]): void {
+  for (const v of values) {
+    if (/[\r\n]/.test(String(v))) throw new Error("AMI credentials may not contain line breaks");
   }
 }
 

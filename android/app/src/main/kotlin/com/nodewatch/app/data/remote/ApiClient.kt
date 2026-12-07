@@ -53,10 +53,11 @@ class ApiClient @Inject constructor(private val okhttp: OkHttpClient) {
     suspend fun login(server: Server, username: String, password: String, label: String): Result<String> =
         runCatching {
             @Serializable data class Body(val username: String, val password: String, val label: String)
-            val resp = post("${server.baseUrl}/api/token", null, json.encodeToString(Body(username, password, label)))
-            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val parsed = Json.parseToJsonElement(resp.body!!.string()).jsonObject
-            parsed["token"]!!.jsonPrimitive.content
+            post("${server.baseUrl}/api/token", null, json.encodeToString(Body(username, password, label))).use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val parsed = Json.parseToJsonElement(resp.body!!.string()).jsonObject
+                parsed["token"]!!.jsonPrimitive.content
+            }
         }
 
     suspend fun connect(
@@ -75,8 +76,9 @@ class ApiClient @Inject constructor(private val okhttp: OkHttpClient) {
             ConnectMode.MONITOR       -> "monitor"
             ConnectMode.LOCAL_MONITOR -> "localmonitor"
         }
-        val resp = post("${server.baseUrl}/api/connect", token, json.encodeToString(Body(localNode, remoteNode, modeStr, permanent.toString())))
-        if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        post("${server.baseUrl}/api/connect", token, json.encodeToString(Body(localNode, remoteNode, modeStr, permanent.toString()))).use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        }
     }
 
     suspend fun disconnect(
@@ -88,24 +90,28 @@ class ApiClient @Inject constructor(private val okhttp: OkHttpClient) {
             @SerialName("remote_node") val remoteNode: String,
             val permanent: String,
         )
-        val resp = post("${server.baseUrl}/api/disconnect", token, json.encodeToString(Body(localNode, remoteNode, permanent.toString())))
-        if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        post("${server.baseUrl}/api/disconnect", token, json.encodeToString(Body(localNode, remoteNode, permanent.toString()))).use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        }
     }
 
     suspend fun sendDtmf(server: Server, token: String, node: String, digits: String): Result<Unit> = runCatching {
         @Serializable data class Body(@SerialName("local_node") val localNode: String, val digits: String)
-        val resp = post("${server.baseUrl}/api/dtmf", token, json.encodeToString(Body(node, digits)))
-        if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        post("${server.baseUrl}/api/dtmf", token, json.encodeToString(Body(node, digits))).use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${resp.body?.string()}")
+        }
     }
 
     suspend fun getFavoriteStatuses(server: Server, token: String): Result<List<FavoriteNodeStatus>> = runCatching {
-        val resp = get("${server.baseUrl}/api/favorites/status", token)
-        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-        json.decodeFromString(resp.body!!.string())
+        get("${server.baseUrl}/api/favorites/status", token).use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            json.decodeFromString(resp.body!!.string())
+        }
     }
 
     suspend fun revokeToken(server: Server, token: String): Result<Unit> = runCatching {
-        val resp = delete("${server.baseUrl}/api/token", token)
-        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+        delete("${server.baseUrl}/api/token", token).use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+        }
     }
 }

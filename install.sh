@@ -69,6 +69,86 @@ if $UNINSTALL; then
   exit 0
 fi
 
+# ── Service account, permissions and systemd unit ────────────────────────────
+# nodewatch runs as an unprivileged system user. The only root action it may
+# take is the Asterisk restart script, allowed through one narrow sudo rule.
+SVC_USER="nodewatch"
+ASTRES="/usr/local/sbin/astres.sh"
+
+setup_service_user() {
+  if ! id "$SVC_USER" &>/dev/null; then
+    useradd --system --no-create-home --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$SVC_USER"
+    info "Created system user $SVC_USER"
+  fi
+  # Read access to astdb.txt and other Asterisk-owned files
+  if getent group asterisk &>/dev/null; then usermod -aG asterisk "$SVC_USER"; fi
+  if [[ -x "$ASTRES" ]] && [[ -d /etc/sudoers.d ]]; then
+    local rule="/etc/sudoers.d/nodewatch"
+    echo "$SVC_USER ALL=(root) NOPASSWD: $ASTRES" > "$rule.tmp"
+    chmod 440 "$rule.tmp"
+    if visudo -cf "$rule.tmp" &>/dev/null; then mv "$rule.tmp" "$rule"; else rm -f "$rule.tmp"; warn "Could not install sudo rule for $ASTRES"; fi
+  fi
+}
+
+# config.toml holds the admin and AMI passwords: owner-only, owned by the
+# service user (it rewrites the file when settings change). The .bak file is
+# pre-created because the service can't create files in the root-owned dir.
+fix_config_perms() {
+  [[ -f "$CONFIG" ]] || return 0
+  # Older installs ran the Asterisk restart script directly as root.
+  sed -i 's|"shell:/usr/local/sbin/astres.sh"|"shell:sudo -n /usr/local/sbin/astres.sh"|' "$CONFIG"
+  touch "${CONFIG}.bak"
+  chown "$SVC_USER:$SVC_USER" "$CONFIG" "${CONFIG}.bak"
+  chmod 600 "$CONFIG" "${CONFIG}.bak"
+}
+
+write_service_unit() {
+  cat > "/etc/systemd/system/${SERVICE}.service" << UNIT
+[Unit]
+Description=AllStar Node Monitor (nodewatch)
+After=network.target asterisk.service
+
+[Service]
+Type=simple
+User=$SVC_USER
+Group=$SVC_USER
+WorkingDirectory=$INSTALL_DIR
+ExecStart=/usr/bin/node --experimental-strip-types server.ts
+Restart=always
+RestartSec=5
+UMask=0077
+# Hardening. NoNewPrivileges is left off so the sudo rule for $ASTRES works.
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+}
+
+# Preserves config.toml across a git pull (config.toml is tracked in git).
+pull_preserving_config() {
+  local saved=""
+  if [[ -f "$CONFIG" ]]; then
+    saved=$(mktemp)
+    chmod 600 "$saved"
+    cp "$CONFIG" "$saved"
+  fi
+  git -C "$INSTALL_DIR" checkout -- config.toml 2>/dev/null || true
+  git -C "$INSTALL_DIR" pull -q
+  if [[ -n "$saved" ]]; then
+    cp "$saved" "$CONFIG"
+    rm -f "$saved"
+    info "config.toml preserved"
+  fi
+}
+
 # ── Find a free port ──────────────────────────────────────────────────────────
 # If config.toml already exists and no --port was given, start from its port
 # so we don't needlessly change a working install.
@@ -89,13 +169,13 @@ done
 if $UPDATE_ONLY; then
   [[ -d "$INSTALL_DIR/.git" ]] || die "$INSTALL_DIR not found. Run without --update to do a fresh install."
   step "Pulling latest code..."
-  [[ -f "$CONFIG" ]] && cp "$CONFIG" "/tmp/nodewatch_config.toml"
-  git -C "$INSTALL_DIR" checkout -- config.toml 2>/dev/null || true
-  git -C "$INSTALL_DIR" pull -q
-  [[ -f "/tmp/nodewatch_config.toml" ]] && cp "/tmp/nodewatch_config.toml" "$CONFIG" && info "config.toml preserved"
+  pull_preserving_config
   npm --prefix "$INSTALL_DIR" install --omit=dev --silent
   cp "$INSTALL_DIR/nodewatch-ctl" "/usr/local/bin/nodewatch"
   chmod +x "/usr/local/bin/nodewatch"
+  setup_service_user
+  fix_config_perms
+  write_service_unit
   systemctl restart "$SERVICE" 2>/dev/null || true
   info "Updated and restarted. Done."
   exit 0
@@ -135,10 +215,7 @@ fi
 step "Installing nodewatch to $INSTALL_DIR..."
 if [[ -d "$INSTALL_DIR/.git" ]]; then
   info "Repository already exists — pulling latest"
-  [[ -f "$CONFIG" ]] && cp "$CONFIG" "/tmp/nodewatch_config.toml"
-  git -C "$INSTALL_DIR" checkout -- config.toml 2>/dev/null || true
-  git -C "$INSTALL_DIR" pull -q
-  [[ -f "/tmp/nodewatch_config.toml" ]] && cp "/tmp/nodewatch_config.toml" "$CONFIG" && info "config.toml preserved"
+  pull_preserving_config
 else
   info "Cloning from $REPO"
   git clone -q "$REPO" "$INSTALL_DIR"
@@ -233,6 +310,7 @@ if [[ -f "$CONFIG" ]] && ! $RECONFIGURE; then
 else
   step "Writing config.toml..."
   [[ -f "$CONFIG" ]] && cp "$CONFIG" "${CONFIG}.bak" && info "Backed up existing config to config.toml.bak"
+  ( umask 077; : > "$CONFIG" )   # create owner-only before writing secrets
 
   # Build [[nodes]] blocks for each local node
   NODES_TOML=""
@@ -401,7 +479,7 @@ command = "module reload app_rpt.so"
 
 [[commands]]
 label   = "Restart Asterisk"
-command = "shell:/usr/local/sbin/astres.sh"
+command = "shell:sudo -n /usr/local/sbin/astres.sh"
 TOML
 
   info "config.toml written"
@@ -409,24 +487,9 @@ fi
 
 # ── 6. systemd service ────────────────────────────────────────────────────────
 step "Setting up systemd service..."
-cat > "/etc/systemd/system/${SERVICE}.service" << EOF
-[Unit]
-Description=AllStar Node Monitor (nodewatch)
-After=network.target asterisk.service
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=$INSTALL_DIR
-ExecStart=/usr/bin/node --experimental-strip-types server.ts
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-systemctl daemon-reload
+setup_service_user
+fix_config_perms
+write_service_unit
 systemctl enable "$SERVICE" >/dev/null 2>&1
 if systemctl is-active --quiet "$SERVICE"; then
   systemctl restart "$SERVICE"
@@ -488,5 +551,5 @@ echo ""
 echo -e "  Config:   ${INSTALL_DIR}/config.toml"
 echo -e "  Manage:   nodewatch <status|restart|logs|update|configure|uninstall>"
 echo ""
-warn "Default login password is 'changeme' — update [auth] password in config.toml"
+warn "Default login password is 'changeme' — log in and change it; all controls stay locked until you do"
 echo ""

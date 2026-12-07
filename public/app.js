@@ -518,11 +518,11 @@ function buildNodePanel(nodeCfg) {
   panel.id = `panel-${nodeCfg.node}`;
   panel.innerHTML = `
     <div class="node-panel-header">
-      <span class="node-num">${nodeCfg.node}</span>
-      <span class="node-label">${nodeCfg.label ?? ""}</span>
-      <span class="state-badge idle" id="badge-${nodeCfg.node}">Idle</span>
+      <span class="node-num">${escHtml(nodeCfg.node)}</span>
+      <span class="node-label">${escHtml(nodeCfg.label ?? "")}</span>
+      <span class="state-badge idle" id="${escAttr(`badge-${nodeCfg.node}`)}">Idle</span>
     </div>
-    <div id="table-wrap-${nodeCfg.node}">
+    <div id="${escAttr(`table-wrap-${nodeCfg.node}`)}">
       <div class="no-connections">Waiting for data…</div>
     </div>`;
   return panel;
@@ -600,10 +600,10 @@ function renderNodeTable(status) {
       </td>
       <td class="node-col">${escHtml(c.node)}</td>
       <td class="info-col">${escHtml(c.info || c.ip || "")}</td>
-      <td class="muted-col" id="lkey-${nodeNum}-${c.node}">${formatLastKeyed(c.last_keyed)}</td>
+      <td class="muted-col" id="${escAttr(`lkey-${nodeNum}-${c.node}`)}">${formatLastKeyed(c.last_keyed)}</td>
       <td class="muted-col">${escHtml(c.link)}</td>
       <td class="muted-col">${escHtml(c.direction)}</td>
-      <td class="muted-col" id="elap-${nodeNum}-${c.node}">${formatElapsed(c.elapsed)}</td>
+      <td class="muted-col" id="${escAttr(`elap-${nodeNum}-${c.node}`)}">${formatElapsed(c.elapsed)}</td>
       <td class="muted-col">${modeLabel(c.mode)}</td>
     </tr>`;
 
@@ -775,7 +775,7 @@ async function loadConsole() {
     consoleNode = String(config.nodes[0]?.node ?? "");
 
     const nodeOptions = config.nodes.map(n =>
-      `<option value="${n.node}">${n.node}${n.label ? " — " + escHtml(n.label) : ""}</option>`
+      `<option value="${escAttr(n.node)}">${escHtml(n.node)}${n.label ? " — " + escHtml(n.label) : ""}</option>`
     ).join("");
 
     area.innerHTML = `
@@ -888,7 +888,7 @@ function renderSettings(cfg, area) {
       <label>Username</label>
       <input id="s-auth-user" type="text" value="${escAttr(cfg.auth.username)}">
       <label>Password</label>
-      <input id="s-auth-pass" type="password" value="${escAttr(cfg.auth.password)}">
+      <div class="settings-hint">Change it in the Security section below.</div>
       <label>Session timeout (seconds)</label>
       <input id="s-session-timeout" type="number" min="60" value="${cfg.auth.session_timeout_s}">
     </div>`));
@@ -1041,20 +1041,20 @@ function buildNodeCard(n) {
   card.className = "s-node-card";
   card.innerHTML = `
     <div class="s-node-card-header">
-      <span class="s-node-card-title">Node ${n.node || "New"}</span>
+      <span class="s-node-card-title">Node ${escHtml(n.node || "New")}</span>
       <span class="spacer"></span>
       <button class="danger s-remove-node" style="padding:3px 8px;font-size:11px">Remove</button>
     </div>
     <div class="settings-grid">
       <label>Node Number</label>
-      <input class="s-node-num" type="number" value="${n.node || ""}">
+      <input class="s-node-num" type="number" value="${escAttr(n.node || "")}">
       <label>Host</label>
       <input class="s-node-host" type="text" value="${escAttr(n.host || "127.0.0.1")}">
       <div class="settings-hint">IP of the Asterisk server. Custom port: 192.168.1.10:5038</div>
       <label>AMI Username</label>
       <input class="s-node-user" type="text" value="${escAttr(n.user || "")}">
       <label>AMI Password</label>
-      <input class="s-node-pass" type="password" value="${escAttr(n.password || "")}">
+      <input class="s-node-pass" type="password" value="" placeholder="${n.node ? "(unchanged)" : ""}" autocomplete="new-password">
       <label>Label <span style="font-size:10px">(optional)</span></label>
       <input class="s-node-label" type="text" value="${escAttr(n.label || "")}">
       <label>Private</label>
@@ -1134,7 +1134,6 @@ async function _saveSettingsInner(originalCfg, setMsg) {
     },
     auth: {
       username:          document.getElementById("s-auth-user").value.trim(),
-      password:          document.getElementById("s-auth-pass").value,
       session_timeout_s: parseInt(document.getElementById("s-session-timeout").value) || 3600,
     },
     display: {
@@ -1186,14 +1185,18 @@ async function generateProvisionCommand(panel) {
     if (!res.ok) { msg.textContent = "Failed to get token — are you logged in?"; btn.disabled = false; btn.textContent = "Generate Provision Command"; return; }
     const d = await res.json();
 
+    // Download to a temp file and check its SHA-256 before running it as root,
+    // so a tampered script (e.g. altered in transit over plain HTTP) is refused.
     const cmd =
-      `curl -fsSL '${d.server_url}/api/provision/script' | \\\n` +
+      `f=$(mktemp) && \\\n` +
+      `curl -fsSL '${d.server_url}/api/provision/script' -o "$f" && \\\n` +
+      `echo '${d.script_sha256}  '"$f" | sha256sum -c --quiet - && \\\n` +
       `sudo env \\\n` +
       `  NODEWATCH_URL='${d.server_url}' \\\n` +
       `  TOKEN_ID='${d.token_id}' \\\n` +
       `  KEY_HEX='${d.key_hex}' \\\n` +
       `  IV_HEX='${d.iv_hex}' \\\n` +
-      `  bash`;
+      `  bash "$f"; rm -f "$f"`;
 
     textarea.value = cmd;
     result.style.display = "block";
@@ -1502,7 +1505,7 @@ function escHtml(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
 function escAttr(s) {
-  return String(s ?? "").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  return escHtml(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 // ── Start ─────────────────────────────────────────────────────────────────────
