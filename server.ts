@@ -20,6 +20,7 @@ import * as path  from "node:path";
 import * as os    from "node:os";
 import * as crypto from "node:crypto";
 import * as dgram from "node:dgram";
+import * as net   from "node:net";
 import { exec } from "node:child_process";
 import { parse as parseToml } from "smol-toml";
 import { AMIClient, type NodeStatus, type NodeConn } from "./ami.ts";
@@ -573,8 +574,8 @@ setInterval(() => {
 
 // ── Login throttling ──────────────────────────────────────────────────────────
 // After LOGIN_MAX_FAILURES bad passwords from one address inside the window,
-// further attempts from it are refused until the window passes. (Behind a
-// reverse proxy every client shares the proxy's address.)
+// further attempts from it are refused until the window passes. The address
+// comes from clientIp(), so clients behind a local proxy are counted separately.
 
 const LOGIN_WINDOW_MS    = 15 * 60_000;
 const LOGIN_MAX_FAILURES = 10;
@@ -597,6 +598,27 @@ setInterval(() => {
   for (const [ip, f] of loginFailures) if (Date.now() - f.first > LOGIN_WINDOW_MS) loginFailures.delete(ip);
 }, LOGIN_WINDOW_MS);
 
+// The address login throttling is keyed on. A request that arrives over
+// loopback came through a proxy on this host (e.g. cloudflared or a local
+// reverse proxy), so the real client is taken from the header that proxy sets:
+// Cf-Connecting-IP first, else the last X-Forwarded-For entry (the one the
+// local proxy appended). Headers on connections from anywhere else are ignored,
+// so a remote client can't pick its own address to dodge the limit.
+function isLoopback(addr: string): boolean {
+  return addr === "::1" || addr.startsWith("127.") || addr.startsWith("::ffff:127.");
+}
+
+function clientIp(req: http.IncomingMessage): string {
+  const peer = req.socket.remoteAddress ?? "unknown";
+  if (!isLoopback(peer)) return peer;
+  const cf = String(req.headers["cf-connecting-ip"] ?? "").trim();
+  if (net.isIP(cf)) return cf;
+  const xff = String(req.headers["x-forwarded-for"] ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  const last = xff[xff.length - 1] ?? "";
+  if (net.isIP(last)) return last;
+  return peer;
+}
+
 // Constant-time comparison (hashing first makes the lengths equal).
 function safeEqual(a: unknown, b: string): boolean {
   if (typeof a !== "string") return false;
@@ -607,7 +629,7 @@ function safeEqual(a: unknown, b: string): boolean {
 
 // "ok" | "blocked" | "bad" — counts the failure when the password is wrong.
 function checkCredentials(req: http.IncomingMessage, body: Record<string, unknown>): "ok" | "blocked" | "bad" {
-  const ip = req.socket.remoteAddress ?? "unknown";
+  const ip = clientIp(req);
   if (loginBlocked(ip)) return "blocked";
   const userOk = safeEqual(body.username, cfg.auth.username);
   const passOk = safeEqual(body.password, cfg.auth.password);
@@ -1204,7 +1226,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const s = sessionFromReq(req);
     if (!s) { json(res, 401, { error: "Not logged in" }); return; }
     const body = await readBody(req);
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = clientIp(req);
     if (loginBlocked(ip)) { json(res, 429, { error: "Too many failed attempts — try again later" }); return; }
     if (!safeEqual(body.current_password, cfg.auth.password)) {
       noteLoginFailure(ip);
