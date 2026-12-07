@@ -5,7 +5,7 @@
         android:name=".NodewatchApp"
         android:label="nodewatch"
         android:theme="@style/Theme.Nodewatch"
-        android:allowBackup="true">
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

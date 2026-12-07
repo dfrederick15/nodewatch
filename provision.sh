@@ -17,7 +17,7 @@
 #   4. Opens firewall port 5038 from the nodewatch server
 #   5. Reloads the Asterisk Manager
 #   6. Encrypts credentials and sends them to nodewatch
-#   7. nodewatch saves the node and restarts automatically
+#   7. nodewatch saves the node and starts polling it
 
 set -euo pipefail
 
@@ -31,6 +31,10 @@ die()  { echo -e "\n${R}  ✗  ERROR:${NC} $*" >&2; exit 1; }
 for V in NODEWATCH_URL TOKEN_ID KEY_HEX IV_HEX; do
   [[ -n "${!V:-}" ]] || die "Required env var $V is not set. Use the full command from the nodewatch UI."
 done
+
+[[ "$KEY_HEX"  =~ ^[0-9a-fA-F]{64}$ ]] || die "KEY_HEX must be 64 hex characters"
+[[ "$IV_HEX"   =~ ^[0-9a-fA-F]{32}$ ]] || die "IV_HEX must be 32 hex characters"
+[[ "$TOKEN_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || die "TOKEN_ID is malformed"
 
 # ── Require root ───────────────────────────────────────────────────────────────
 [[ $EUID -eq 0 ]] || die "Run as root (prepend sudo env ... to the command)"
@@ -55,11 +59,17 @@ ok "AllStar node(s): ${NODES[*]}"
 
 # ── Determine nodewatch server host (strip protocol/port) ──────────────────────
 NW_HOST=$(echo "$NODEWATCH_URL" | sed 's|https\?://||;s|[:/].*||')
+# The AMI permit line and firewall rules need a literal IPv4 address. Check
+# this before anything on the system is changed.
+if ! [[ "$NW_HOST" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] ||
+   (( BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 255 || BASH_REMATCH[4] > 255 )); then
+  die "NODEWATCH_URL must use the nodewatch server's IPv4 address (got '$NW_HOST'). Open nodewatch by IP and regenerate the command."
+fi
 ok "Nodewatch server: $NW_HOST"
 
 # ── Generate random AMI password ───────────────────────────────────────────────
 AMI_USER="nodewatch"
-AMI_PASS=$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24 || openssl rand -hex 12)
+AMI_PASS=$(openssl rand -hex 16)
 ok "Generated AMI credentials for [$AMI_USER]"
 
 # ── Update manager.conf ────────────────────────────────────────────────────────
@@ -85,12 +95,12 @@ def patch_general(m):
     return body
 
 if '[general]' in txt:
-    txt = re.sub(r'\[general\].*?(?=\[|\Z)', patch_general, txt, flags=re.DOTALL)
+    txt = re.sub(r'^\[general\].*?(?=^\[|\Z)', patch_general, txt, flags=re.DOTALL | re.MULTILINE)
 else:
     txt = '[general]\nenabled = yes\nbindaddr = 0.0.0.0\nport = 5038\n\n' + txt
 
 # Remove existing [nodewatch] stanza if present
-txt = re.sub(r'\[' + re.escape(ami_user) + r'\].*?(?=\[|\Z)', '', txt, flags=re.DOTALL)
+txt = re.sub(r'^\[' + re.escape(ami_user) + r'\].*?(?=^\[|\Z)', '', txt, flags=re.DOTALL | re.MULTILINE)
 
 # Append fresh stanza
 stanza = (
@@ -133,7 +143,7 @@ if [[ $FW_DONE -eq 0 ]] && command -v iptables &>/dev/null; then
     iptables -C INPUT -s "$NW_HOST" -p tcp --dport 5038 -j ACCEPT 2>/dev/null || \
         iptables -I INPUT -s "$NW_HOST" -p tcp --dport 5038 -j ACCEPT
     command -v netfilter-persistent &>/dev/null && netfilter-persistent save >/dev/null 2>&1 || true
-    command -v iptables-save &>/dev/null && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    command -v netfilter-persistent &>/dev/null || warn "iptables rule is not persistent — save it with your distro's tooling"
     ok "iptables: allowed port 5038 from $NW_HOST"
     FW_DONE=1
 fi

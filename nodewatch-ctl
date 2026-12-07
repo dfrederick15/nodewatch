@@ -59,17 +59,10 @@ case "$cmd" in
 
   update)
     need_root update
-    [[ -d "$INSTALL_DIR/.git" ]] || die "Install directory not found: $INSTALL_DIR"
-    step "Pulling latest code..."
-    git -C "$INSTALL_DIR" pull
-    npm --prefix "$INSTALL_DIR" install --omit=dev --silent
-    # Refresh the control script in case it changed
-    if [[ -f "$INSTALL_DIR/nodewatch-ctl" ]]; then
-      cp "$INSTALL_DIR/nodewatch-ctl" "$CTL_BIN"
-      chmod +x "$CTL_BIN"
-    fi
-    systemctl restart "$SERVICE"
-    info "Updated and restarted"
+    [[ -f "$INSTALL_DIR/install.sh" ]] || die "Install directory not found: $INSTALL_DIR"
+    # The installer's update path preserves config.toml, refreshes this script,
+    # and re-applies the service user, file permissions and systemd unit.
+    exec bash "$INSTALL_DIR/install.sh" --update
     ;;
 
   configure)
